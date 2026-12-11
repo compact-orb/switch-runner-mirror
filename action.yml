@@ -1,26 +1,140 @@
-name: 'Switch runner mirror'
+name: Switch Runner Mirror
 description: >-
-  Switches package manager mirrors to a reliable, high-throughput mirror on
-  Linux runners.
+  Configure Ubuntu APT mirrors with Azure primary and multi-cloud
+  fallbacks, plus tighter APT failover settings.
 
 runs:
-  using: "composite"
+  using: composite
   steps:
-    - name: 'Switch Ubuntu mirror'
+    - name: Switch Ubuntu APT Mirror
       shell: bash
       run: |
-        mirror="http://mirrors.edge.kernel.org/ubuntu/"
-        if [[ -f "/etc/apt/apt-mirrors.txt" ]]; then
-          printf "%s\n" "${mirror}" | \
-            sudo tee /etc/apt/apt-mirrors.txt > /dev/null
+        set -euo pipefail
+        shopt -s nullglob
+
+        codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+        is_ports=false
+        for src in \
+          /etc/apt/apt-mirrors.txt \
+          /etc/apt/sources.list.d/ubuntu.sources \
+          /etc/apt/sources.list
+        do
+          if [[ -f "${src}" ]] && \
+            grep --fixed-strings --quiet "ubuntu-ports" "${src}"
+          then
+            is_ports=true
+            break
+          fi
+        done
+
+        # Tiers: 1=Azure, 2=AWS US, 3=GCP US, 4=kernel.org, 5=Ubuntu.
+        candidates=()
+        if [[ "${is_ports}" == "true" ]]; then
+          candidates+=(
+            "1 http://azure.ports.ubuntu.com/ubuntu-ports/"
+          )
+          for region in us-east-1 us-east-2 us-west-1 us-west-2; do
+            candidates+=(
+              "2 http://${region}.ec2.ports.ubuntu.com/ubuntu-ports/"
+            )
+          done
+          for region in \
+            us-central1 us-east1 us-east4 us-east5 \
+            us-west1 us-west2 us-west3 us-west4
+          do
+            candidates+=(
+              "3 http://${region}.gce.ports.ubuntu.com/ubuntu-ports/"
+            )
+          done
+          candidates+=(
+            "4 http://ports.ubuntu.com/ubuntu-ports/"
+          )
+        else
+          candidates+=(
+            "1 http://azure.archive.ubuntu.com/ubuntu/"
+          )
+          for region in us-east-1 us-east-2 us-west-1 us-west-2; do
+            candidates+=(
+              "2 http://${region}.ec2.archive.ubuntu.com/ubuntu/"
+            )
+          done
+          for region in \
+            us-central1 us-east1 us-east4 us-east5 \
+            us-west1 us-west2 us-west3 us-west4
+          do
+            candidates+=(
+              "3 http://${region}.gce.archive.ubuntu.com/ubuntu/"
+            )
+          done
+          candidates+=(
+            "4 http://mirrors.edge.kernel.org/ubuntu/"
+            "5 http://archive.ubuntu.com/ubuntu/"
+            "5 http://security.ubuntu.com/ubuntu/"
+          )
         fi
-        if [[ -f "/etc/apt/sources.list.d/ubuntu.sources" ]]; then
-          sudo sed --in-place --regexp-extended \
-            "s|https?://[^ ]*ubuntu\.com/ubuntu/?|${mirror}|g" \
-            /etc/apt/sources.list.d/ubuntu.sources
+
+        tmp_dir="$(mktemp --directory)"
+        trap 'rm --force --recursive "${tmp_dir}"' EXIT
+
+        # Probe candidates in parallel; rank by tier then latency.
+        idx=0
+        for entry in "${candidates[@]}"; do
+          tier="${entry%% *}"
+          url="${entry#* }"
+          (
+            elapsed="$(curl --connect-timeout 2 --fail --head --max-time 4 \
+              --output /dev/null --silent --write-out '%{time_total}' \
+              "${url}dists/${codename}/InRelease" 2>/dev/null || true)"
+            if [[ -n "${elapsed}" ]]; then
+              printf '%s %s %s\n' "${tier}" "${elapsed}" "${url}" \
+                > "${tmp_dir}/${idx}"
+            fi
+          ) &
+          idx=$((idx + 1))
+        done
+        wait
+
+        ranked=()
+        probe_files=("${tmp_dir}"/*)
+        if (( ${#probe_files[@]} > 0 )); then
+          while IFS= read -r line; do
+            ranked+=("${line#* * }")
+          done < <(cat "${probe_files[@]}" | sort --key=1,1n --key=2,2n)
         fi
-        if [[ -f "/etc/apt/sources.list" ]]; then
-          sudo sed --in-place --regexp-extended \
-            "s|https?://[^ ]*ubuntu\.com/ubuntu/?|${mirror}|g" \
+
+        # Fall back to the full static list if all probes failed.
+        if (( ${#ranked[@]} == 0 )); then
+          for entry in "${candidates[@]}"; do
+            ranked+=("${entry#* }")
+          done
+        fi
+
+        if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+          prio=1
+          {
+            for url in "${ranked[@]}"; do
+              printf '%s\tpriority:%d\n' "${url}" "${prio}"
+              prio=$((prio + 1))
+            done
+          } | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
+        else
+          top="${ranked[0]}"
+          for file in \
+            /etc/apt/sources.list.d/ubuntu.sources \
             /etc/apt/sources.list
+          do
+            if [[ -f "${file}" ]]; then
+              sudo sed --in-place --regexp-extended \
+                "s|https?://[^ ]*ubuntu\.com/ubuntu(-ports)?/?|${top}|g" \
+                "${file}"
+            fi
+          done
         fi
+
+        sudo tee /etc/apt/apt.conf.d/99switch-runner-mirror > /dev/null \
+          << 'EOF'
+        Acquire::Retries "2";
+        Acquire::Retries::Delay "false";
+        Acquire::http::Timeout "10";
+        Acquire::https::Timeout "10";
+        EOF
